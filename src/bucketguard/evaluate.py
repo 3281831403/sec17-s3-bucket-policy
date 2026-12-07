@@ -20,8 +20,17 @@ MAX_CONDITIONS = 3
 ACCOUNT = re.compile(r"^[0-9]{12}$")
 ANON = "anonymous"
 BUCKET = re.compile(r"^[a-z0-9][a-z0-9.-]{1,62}$")
-ACTION = re.compile(r"^s3:(\*|[A-Za-z]+)$")
+ACTION = re.compile(r"^s3:(?:\*|[A-Za-z]+(?:\*)?)$")
 OBJECT_ACTIONS = ("s3:GetObject", "s3:PutObject", "s3:DeleteObject")
+LIST_ACTION = "s3:ListBucket"
+READ_ACTIONS = ("s3:GetObject", LIST_ACTION)
+WRITE_ACTIONS = ("s3:PutObject", "s3:DeleteObject")
+REQUEST_ACTIONS = OBJECT_ACTIONS + (LIST_ACTION,)
+# Conditions that pin an authorization to a network location: a source
+# endpoint (VPC endpoint / VPC) or an address segment (IpAddress / CIDR).
+# Such grants are restricted authorizations, not public ones.
+SOURCE_ENDPOINT_KEYS = {"aws:sourcevpce", "aws:sourcevpc"}
+ARN_PREFIX = "arn:aws:s3:::"
 
 def _fail():
     raise ValueError(ERROR)
@@ -85,7 +94,12 @@ def profile():
 
 
 def _principal_list(value):
-    items = [value] if isinstance(value, str) else list(value)[:1]
+    if isinstance(value, str):
+        items = [value]
+    elif isinstance(value, list) and value:
+        items = value
+    else:
+        _fail()
     out = []
     for item in items:
         if not isinstance(item, str):
@@ -185,10 +199,10 @@ def _request(raw):
     if principal != ANON and ACCOUNT.match(principal) is None:
         _fail()
     action = _text(body["action"], 32)
-    if ACTION.match(action) is None:
+    if action not in REQUEST_ACTIONS:
         _fail()
     resource = _text(body["resource"], 200)
-    if not resource.startswith("arn:aws:s3:::"):
+    if not resource.startswith(ARN_PREFIX):
         _fail()
     if not isinstance(body["context"], dict) or len(body["context"]) > 5:
         _fail()
@@ -207,10 +221,20 @@ def resolve_resource(configured, request):
     if configured.get("state") != "configured":
         return configured
     body = _request(request)
-    rest = body["resource"][len("arn:aws:s3:::") :]
-    bucket, _, key = rest.partition("/")
+    rest = body["resource"][len(ARN_PREFIX) :]
+    bucket, separator, key = rest.partition("/")
     if bucket != configured["bucket"]:
         return _skip("resource", "bucket")
+    # The form must match the action: listing a bucket names the bucket ARN
+    # alone; every object action must carry a non-empty object key.
+    if body["action"] == LIST_ACTION:
+        if separator != "" or key != "":
+            return _skip("resource", "form")
+    elif body["action"] in OBJECT_ACTIONS:
+        if separator == "" or key == "":
+            return _skip("resource", "form")
+    else:
+        return _skip("resource", "form")
     state = dict(configured)
     state.update(
         {
@@ -225,7 +249,9 @@ def resolve_resource(configured, request):
 
 
 def _principal_match(statement, principal):
-    return principal in statement["principal"]
+    # A star principal covers anonymous callers and every twelve-digit account;
+    # list entries and concrete accounts are compared by exact equality.
+    return "*" in statement["principal"] or principal in statement["principal"]
 
 
 def _action_match(statement, action):
@@ -251,24 +277,55 @@ def _like(pattern, value):
     return re.match(regex, value) is not None
 
 
-def _condition_match(condition, context):
-    for key, rule in condition.items():
-        if key == "aws:SourceVpce":
+def _ip_in_segments(value, candidates):
+    """True when the context address falls in any candidate CIDR/address."""
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    for candidate in candidates:
+        try:
+            if "/" in candidate:
+                network = ipaddress.ip_network(candidate, strict=False)
+                if address.version == network.version and address in network:
+                    return True
+            elif address == ipaddress.ip_address(candidate):
+                return True
+        except ValueError:
             continue
+    return False
+
+
+def _has_source_restriction(condition):
+    """A condition that pins the grant to an endpoint or a source address."""
+    for key, rule in condition.items():
+        if rule["operator"] == "IpAddress":
+            return True
+        if key.lower() in SOURCE_ENDPOINT_KEYS:
+            return True
+    return False
+
+
+def _condition_match(condition, context):
+    # Every condition key must hold; the values of one rule are alternatives.
+    # Source-endpoint conditions (e.g. aws:SourceVpce) are evaluated like any
+    # other condition and must never be skipped.
+    for key, rule in condition.items():
         value = context.get(key)
         if value is None:
             return False
         operator = rule["operator"]
-        matched = False
-        for candidate in rule["values"]:
-            if operator == "StringEquals" and value == candidate:
-                matched = True
-            elif operator == "StringLike" and value == candidate:
-                matched = True
-            elif operator == "Bool" and value.lower() == candidate.lower():
-                matched = True
-            elif operator == "IpAddress":
-                matched = True
+        candidates = rule["values"]
+        if operator == "StringEquals":
+            matched = value in candidates
+        elif operator == "StringLike":
+            matched = any(_like(pattern, value) for pattern in candidates)
+        elif operator == "Bool":
+            matched = any(value.lower() == candidate.lower() for candidate in candidates)
+        elif operator == "IpAddress":
+            matched = _ip_in_segments(value, candidates)
+        else:
+            matched = False
         if not matched:
             return False
     return True
@@ -285,14 +342,17 @@ def _statement_hit(statement, body):
 
 
 def eval_policy(resolved, request):
-    """Deny wins, then any allow makes the request a policy allow."""
+    """Deny wins (a hit deny stops the chain), then any allow makes a policy allow.
+
+    A hitting allow with a star principal is a public policy grant unless its
+    conditions pin the caller to a source endpoint or address segment, in
+    which case it is a restricted grant and not public.
+    """
     if resolved.get("state") != "resolved":
         return resolved
     body = _request(request)
     for statement in resolved["statements"]:
         if statement["effect"] == "Deny" and _statement_hit(statement, body):
-            if body["principal"] in statement["principal"]:
-                continue
             return _skip("policy", "deny")
     allowed = False
     public = False
@@ -302,7 +362,7 @@ def eval_policy(resolved, request):
         if not _statement_hit(statement, body):
             continue
         allowed = True
-        if "*" in statement["principal"] and not statement["condition"]:
+        if "*" in statement["principal"] and not _has_source_restriction(statement["condition"]):
             public = True
     state = dict(resolved)
     state.update(
@@ -317,37 +377,74 @@ def eval_policy(resolved, request):
     return state
 
 
-def _acl_public(grants):
-    return any(grant["permission"] == "READ" for grant in grants)
+def _grant_action_allows(grant, action):
+    """Map an ACL permission onto the actions it may authorize.
+
+    READ covers object reads and bucket listing only; WRITE covers object
+    writes and deletes and must never be treated as read permission.
+    """
+    if grant["permission"] == "READ":
+        return action in READ_ACTIONS
+    if grant["permission"] == "WRITE":
+        return action in WRITE_ACTIONS
+    return False
+
+
+def _grant_applies(grant, principal, action):
+    grantee = grant["grantee"]
+    if grantee == "*":
+        grantee_matches = True
+    else:
+        grantee_matches = grantee == principal
+    return grantee_matches and _grant_action_allows(grant, action)
+
+
+def _acl_allows(grants, body):
+    """Merge grants by grantee and permission; any matching grant authorizes."""
+    return any(_grant_applies(grant, body["principal"], body["action"]) for grant in grants)
+
+
+def _acl_public_for(grants, body):
+    """A world-facing ACL grant (``*`` or anonymous) that serves this request."""
+    return any(
+        grant["grantee"] in ("*", ANON)
+        and _grant_applies(grant, body["principal"], body["action"])
+        for grant in grants
+    )
 
 
 def check_bpa(evaluated, request):
-    """Block public access stops public policy and public ACL grants."""
+    """Block public access stops public policy and public ACL grants.
+
+    Both sources are checked here: a public policy allow (star principal
+    without endpoint/CIDR restrictions) or a public ACL grant that authorizes
+    the request. Restricted policy grants are not public and pass this stage.
+    """
     if evaluated.get("state") != "evaluated":
         return evaluated
-    _request(request)
+    body = _request(request)
+    acl_public = _acl_public_for(evaluated["grants"], body)
     if evaluated["blockPublicAccess"]:
-        if evaluated["publicAllow"]:
+        if evaluated["publicAllow"] or acl_public:
             return _skip("bpa", "bpa")
     state = dict(evaluated)
-    state.update({"state": "bpa_ok", "stage": "bpa", "stages": list(STAGES[:4])})
+    state.update(
+        {
+            "state": "bpa_ok",
+            "stage": "bpa",
+            "stages": list(STAGES[:4]),
+            "aclPublic": acl_public,
+        }
+    )
     return state
 
 
 def check_acl(bpa_ok, request):
-    """Merge the ACL grant only when the policy itself did not allow."""
+    """Merge the ACL grant; the ACL only decides when the policy did not allow."""
     if bpa_ok.get("state") != "bpa_ok":
         return bpa_ok
     body = _request(request)
-    acl_allowed = False
-    for grant in bpa_ok["grants"]:
-        if grant["grantee"] not in ("*", ANON) and grant["grantee"] != body["principal"]:
-            continue
-        if body["action"] == "s3:ListBucket" and grant["permission"] != "READ":
-            continue
-        if body["action"] in OBJECT_ACTIONS and grant["permission"] != "READ":
-            continue
-        acl_allowed = True
+    acl_allowed = _acl_allows(bpa_ok["grants"], body)
     if not bpa_ok["policyAllowed"] and not acl_allowed:
         return _skip("acl", "noallow")
     state = dict(bpa_ok)
@@ -363,7 +460,8 @@ def check_acl(bpa_ok, request):
 
 
 def decide(acl_ok, now):
-    """Bind a granted request to a digest that includes the object key."""
+    """Bind a granted request to a digest covering account, bucket, principal,
+    action and the full resource name, so different object keys differ."""
     if acl_ok.get("state") not in ("acl_ok",):
         return acl_ok
     stamp = _int(now, 0, 10 ** 9)
@@ -374,6 +472,7 @@ def decide(acl_ok, now):
             acl_ok["bucket"],
             body["principal"],
             body["action"],
+            body["resource"],
         ]
     )
     digest = hashlib.sha256(material.encode("ascii")).hexdigest()[:24]
